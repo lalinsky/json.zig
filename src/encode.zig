@@ -29,33 +29,73 @@ pub const Encoder = struct {
         return encodeValue(@TypeOf(value), value, self.writer, self.options);
     }
 
-    pub fn beginObject(self: Encoder) Writer.Error!void {
-        return writeByte(self.writer, '{');
+    /// Starts writing an object, one member at a time. Finish it with
+    /// `ObjectWriter.end`.
+    pub fn object(self: Encoder) Writer.Error!ObjectWriter {
+        try writeByte(self.writer, '{');
+        return .{ .encoder = self };
     }
 
-    pub fn endObject(self: Encoder) Writer.Error!void {
-        return writeByte(self.writer, '}');
-    }
-
-    pub fn beginArray(self: Encoder) Writer.Error!void {
-        return writeByte(self.writer, '[');
-    }
-
-    pub fn endArray(self: Encoder) Writer.Error!void {
-        return writeByte(self.writer, ']');
-    }
-
-    pub fn comma(self: Encoder) Writer.Error!void {
-        return writeByte(self.writer, ',');
-    }
-
-    pub fn writeKey(self: Encoder, key: []const u8) Writer.Error!void {
-        try writeString(key, self.writer);
-        try writeByte(self.writer, ':');
+    /// Starts writing an array, one item at a time. Finish it with
+    /// `ArrayWriter.end`.
+    pub fn array(self: Encoder) Writer.Error!ArrayWriter {
+        try writeByte(self.writer, '[');
+        return .{ .encoder = self };
     }
 
     pub fn writeStringValue(self: Encoder, s: []const u8) Writer.Error!void {
         return writeString(s, self.writer);
+    }
+};
+
+/// Writes an object one member at a time, from `Encoder.object`, with the
+/// commas between members put in for you.
+pub const ObjectWriter = struct {
+    encoder: Encoder,
+    empty: bool = true,
+
+    /// Writes a member.
+    pub fn field(self: *ObjectWriter, name: []const u8, value: anytype) EncodeError!void {
+        try self.key(name);
+        try self.encoder.write(value);
+    }
+
+    /// Writes a member's key. Write its value with the encoder next, by
+    /// `write`, `object` or `array`.
+    pub fn key(self: *ObjectWriter, name: []const u8) Writer.Error!void {
+        const w = self.encoder.writer;
+        if (!self.empty) try writeByte(w, ',');
+        self.empty = false;
+        try writeString(name, w);
+        try writeByte(w, ':');
+    }
+
+    pub fn end(self: *ObjectWriter) Writer.Error!void {
+        try writeByte(self.encoder.writer, '}');
+    }
+};
+
+/// Writes an array one item at a time, from `Encoder.array`, with the commas
+/// between items put in for you.
+pub const ArrayWriter = struct {
+    encoder: Encoder,
+    empty: bool = true,
+
+    /// Writes an item.
+    pub fn item(self: *ArrayWriter, value: anytype) EncodeError!void {
+        try self.next();
+        try self.encoder.write(value);
+    }
+
+    /// Starts an item. Write it with the encoder next, by `write`, `object`
+    /// or `array`.
+    pub fn next(self: *ArrayWriter) Writer.Error!void {
+        if (!self.empty) try writeByte(self.encoder.writer, ',');
+        self.empty = false;
+    }
+
+    pub fn end(self: *ArrayWriter) Writer.Error!void {
+        try writeByte(self.encoder.writer, ']');
     }
 };
 

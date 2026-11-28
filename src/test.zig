@@ -888,6 +888,15 @@ test "custom jsonWrite and jsonRead" {
 const Scores = struct {
     map: std.StringHashMapUnmanaged(u32),
 
+    pub fn jsonWrite(self: Scores, encoder: json.Encoder) !void {
+        var members = try encoder.object();
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            try members.field(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        try members.end();
+    }
+
     pub fn jsonRead(decoder: *json.Decoder) !Scores {
         var map: std.StringHashMapUnmanaged(u32) = .empty;
         var members = try decoder.object();
@@ -933,6 +942,11 @@ test "a jsonRead can read an object as a map" {
     defer arena.deinit();
     const empty = try json.decodeFromSliceLeaky(Scores, arena.allocator(), "{ }", .{});
     try testing.expectEqual(@as(u32, 0), empty.map.count());
+    try expectEncodes(empty, "{}");
+
+    var one: Scores = .{ .map = .empty };
+    try one.map.put(arena.allocator(), "a\"b", 2);
+    try expectEncodes(one, "{\"a\\\"b\":2}");
 }
 
 test "a jsonRead can peek at the kind of value" {
@@ -1362,20 +1376,16 @@ const Matrix = struct {
     data: []const f64,
 
     pub fn jsonWrite(self: Matrix, encoder: json.Encoder) !void {
-        try encoder.beginObject();
-        try encoder.writeKey("shape");
-        try encoder.beginArray();
-        try encoder.write(self.rows);
-        try encoder.comma();
-        try encoder.write(self.cols);
-        try encoder.endArray();
-        try encoder.comma();
-        try encoder.writeKey("data");
-        try encoder.write(self.data);
-        try encoder.comma();
-        try encoder.writeKey("note");
+        var members = try encoder.object();
+        try members.key("shape");
+        var shape = try encoder.array();
+        try shape.item(self.rows);
+        try shape.item(self.cols);
+        try shape.end();
+        try members.field("data", self.data);
+        try members.key("note");
         try encoder.writeStringValue("needs \"escaping\"");
-        try encoder.endObject();
+        try members.end();
     }
 
     pub fn jsonRead(decoder: *json.Decoder) !Matrix {
@@ -1414,9 +1424,9 @@ test "Encoder helpers carry options" {
     const T = struct {
         v: f64,
         pub fn jsonWrite(self: @This(), encoder: json.Encoder) !void {
-            try encoder.beginArray();
-            try encoder.write(self.v);
-            try encoder.endArray();
+            var items = try encoder.array();
+            try items.item(self.v);
+            try items.end();
         }
     };
     var buf: [64]u8 = undefined;
@@ -1425,6 +1435,37 @@ test "Encoder helpers carry options" {
         error.NonFiniteFloat,
         json.encodeWithOptions(T{ .v = std.math.inf(f64) }, &w, .{ .non_finite = .fail }),
     );
+}
+
+test "object and array writers put in the commas" {
+    const Doc = struct {
+        pub fn jsonWrite(_: @This(), encoder: json.Encoder) !void {
+            var members = try encoder.object();
+            try members.key("e");
+            var nested = try encoder.object();
+            try nested.end();
+            try members.key("a");
+            var items = try encoder.array();
+            try items.item(1);
+            try items.next();
+            var inner = try encoder.array();
+            try inner.end();
+            try items.item("x");
+            try items.end();
+            try members.field("n", null);
+            try members.end();
+        }
+    };
+    try expectEncodes(Doc{}, "{\"e\":{},\"a\":[1,[],\"x\"],\"n\":null}");
+
+    const Empty = struct {
+        pub fn jsonWrite(_: @This(), encoder: json.Encoder) !void {
+            var members = try encoder.object();
+            try members.end();
+        }
+    };
+    try expectEncodes(Empty{}, "{}");
+    try expectEncodes([_]Empty{ .{}, .{} }, "[{},{}]");
 }
 
 // ------------------------------------------------------------ union formats

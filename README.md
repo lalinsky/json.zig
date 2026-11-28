@@ -188,13 +188,22 @@ const Point = struct {
 };
 ```
 
-For input of a shape no type describes, `jsonRead` can go through the value
-piece by piece. `decoder.object()` reads an object one member at a time, which
-is how a map is read:
+For a shape no type describes, both sides can go piece by piece.
+`encoder.object()` and `decoder.object()` write and read an object one member
+at a time, which is how a map is written and read:
 
 ```zig
 const Scores = struct {
     map: std.StringHashMapUnmanaged(u32),
+
+    pub fn jsonWrite(self: Scores, encoder: json.Encoder) !void {
+        var members = try encoder.object();
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            try members.field(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        try members.end();
+    }
 
     pub fn jsonRead(decoder: *json.Decoder) !Scores {
         var map: std.StringHashMapUnmanaged(u32) = .empty;
@@ -207,10 +216,16 @@ const Scores = struct {
 };
 ```
 
-After each key, read the member's value with `value`, `skipValue`, `object` or
-`array` before asking for the next key. Keys are allocated with the decoder's
-allocator. `decoder.array()` works the same way: while `next()` returns true,
-read one item.
+When writing, `field` writes a whole member, and the commas between members
+are put in for you. To write a value that has to be built piece by piece
+itself, call `key` and then write the value with the encoder's `write`,
+`object` or `array`. `encoder.array()` works the same way, with `item`, and
+`next` followed by the value.
+
+When reading, after each key, read the member's value with `value`,
+`skipValue`, `object` or `array` before asking for the next key. Keys are
+allocated with the decoder's allocator. `decoder.array()` works the same way:
+while `next()` returns true, read one item.
 
 An object or array opened this way has to be read to its end, or the reader
 can't tell where it stops. To stop early, call `skipRest()` instead of

@@ -13,6 +13,8 @@ const decode_mod = @import("decode.zig");
 pub const EncodeOptions = encode_mod.EncodeOptions;
 pub const EncodeError = encode_mod.EncodeError;
 pub const Encoder = encode_mod.Encoder;
+pub const ObjectWriter = encode_mod.ObjectWriter;
+pub const ArrayWriter = encode_mod.ArrayWriter;
 
 pub const DecodeError = decode_mod.DecodeError;
 pub const SliceDecodeError = decode_mod.SliceDecodeError;
