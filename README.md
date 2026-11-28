@@ -188,6 +188,70 @@ const Point = struct {
 };
 ```
 
+For a shape no type describes, both sides can go piece by piece.
+`encoder.object()` and `decoder.object()` write and read an object one member
+at a time, which is how a map is written and read:
+
+```zig
+const Scores = struct {
+    map: std.StringHashMapUnmanaged(u32),
+
+    pub fn jsonWrite(self: Scores, encoder: json.Encoder) !void {
+        var members = try encoder.object();
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            try members.field(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        try members.end();
+    }
+
+    pub fn jsonRead(decoder: *json.Decoder) !Scores {
+        var map: std.StringHashMapUnmanaged(u32) = .empty;
+        var members = try decoder.object();
+        while (try members.next()) |key| {
+            try map.put(decoder.gpa, key, try decoder.value(u32));
+        }
+        return .{ .map = map };
+    }
+};
+```
+
+When writing, `field` writes a whole member, and the commas between members
+are put in for you. To write a value that has to be built piece by piece
+itself, call `key` and then write the value with the encoder's `write`,
+`object` or `array`. `encoder.array()` works the same way, with `item`, and
+`next` followed by the value.
+
+When reading, after each key, read the member's value with `value`,
+`skipValue`, `object` or `array` before asking for the next key. Keys are
+allocated with the decoder's allocator. `decoder.array()` works the same way:
+while `next()` returns true, read one item.
+
+An object or array opened this way has to be read to its end, or the reader
+can't tell where it stops. To stop early, call `skipRest()` instead of
+`next()`. Asking a reader for more before the value inside it is finished, or
+returning from `jsonRead` with one unfinished, panics.
+
+`decoder.peek()` tells you what kind of value comes next, without consuming
+it, for a value that can come in more than one form:
+
+```zig
+const UserRef = union(enum) {
+    id: u64,
+    name: []const u8,
+
+    pub fn jsonRead(decoder: *json.Decoder) !UserRef {
+        return switch (try decoder.peek()) {
+            .number => .{ .id = try decoder.value(u64) },
+            .string => .{ .name = try decoder.value([]const u8) },
+            else => error.UnexpectedToken,
+        };
+    }
+};
+```
+
+Objects and arrays read this way count toward the depth limit like any other.
+
 `error.ReadFailed` from `jsonRead` means the decoder's own reader failed. A `jsonRead` that reads
 from another reader, such as a decompressor, has to return a different error when that one fails.
 
@@ -237,8 +301,9 @@ of the reader's buffer when the value is already there.
 
 ## Limitations
 
-Maps and dynamic documents (there is no `Value` type), untagged unions, and
-comments or trailing commas in input.
+There is no `Value` type, and no built-in support for maps or untagged
+unions. A `jsonRead` can read any of them with `object`, `array` and `peek`,
+as shown above. Comments and trailing commas in input are rejected.
 
 Nesting deeper than 256 levels is rejected.
 

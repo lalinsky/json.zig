@@ -435,6 +435,63 @@ pub const Decoder = struct {
         if (d.reader.bufferedLen() != 0) return error.TrailingData;
     }
 
+    // ------------------------------------------------------------ readers
+
+    /// The kind of the next value, from its first byte, without consuming
+    /// anything but whitespace. A byte that cannot start a value is
+    /// `error.SyntaxError`.
+    pub fn peek(d: *Decoder) DecodeError!Kind {
+        return switch (try d.peekByte()) {
+            '{' => .object,
+            '[' => .array,
+            '"' => .string,
+            '-', '0'...'9' => .number,
+            't', 'f' => .bool,
+            'n' => .null,
+            else => error.SyntaxError,
+        };
+    }
+
+    /// Starts reading the next value as an object, one member at a time.
+    /// Any other kind of value is `error.UnexpectedToken`.
+    pub fn object(d: *Decoder) DecodeError!ObjectReader {
+        try d.expectValueStart('{');
+        try d.pushDepth();
+        return .{ .decoder = d, .depth = d.depth };
+    }
+
+    /// Starts reading the next value as an array, one item at a time. Any
+    /// other kind of value is `error.UnexpectedToken`.
+    pub fn array(d: *Decoder) DecodeError!ArrayReader {
+        try d.expectValueStart('[');
+        try d.pushDepth();
+        return .{ .decoder = d, .depth = d.depth };
+    }
+
+    /// Right after a `{` or `[`: true when an item follows, false when the
+    /// container is empty and its `close` has been consumed.
+    inline fn firstItem(d: *Decoder, comptime close: u8) DecodeError!bool {
+        if (try d.peekByte() != close) return true;
+        d.advance(1);
+        return false;
+    }
+
+    /// Right after an item: true past the `,` before the next one, false
+    /// past the container's `close`.
+    inline fn nextItem(d: *Decoder, comptime close: u8) DecodeError!bool {
+        switch (try d.peekByte()) {
+            ',' => {
+                d.advance(1);
+                return true;
+            },
+            close => {
+                d.advance(1);
+                return false;
+            },
+            else => return error.SyntaxError,
+        }
+    }
+
     // ------------------------------------------------------------- values
 
     /// Decodes the next value as a `T`, through `T.jsonRead` when it has one.
@@ -442,7 +499,10 @@ pub const Decoder = struct {
     /// decoding from a slice treats it as impossible.
     pub fn value(d: *Decoder, comptime T: type) DecodeError!T {
         if (comptime std.meta.hasFn(T, "jsonRead")) {
-            return T.jsonRead(d);
+            const depth = d.depth;
+            const result = try T.jsonRead(d);
+            if (d.depth != depth) @panic("json: " ++ @typeName(T) ++ ".jsonRead returned before reading an object or array it opened to its end");
+            return result;
         }
 
         switch (@typeInfo(T)) {
@@ -466,7 +526,7 @@ pub const Decoder = struct {
             .@"union" => return d.unionValue(T),
             .@"struct" => |info| {
                 if (info.is_tuple) return d.tuple(T);
-                return d.object(T);
+                return d.structValue(T);
             },
             .array => |arr| {
                 // A [N]u8 is encoded as a string, so accept that as well as an
@@ -888,8 +948,7 @@ pub const Decoder = struct {
         try d.pushDepth();
         defer d.depth -= 1;
 
-        if (try d.peekByte() == ']') {
-            d.advance(1);
+        if (!try d.firstItem(']')) {
             // An empty sentinel-terminated slice still needs somewhere to keep
             // its terminator. It has to be allocated rather than a static
             // `&[_:s]Child{}`: freeing a sentinel slice frees `len + 1`
@@ -902,14 +961,7 @@ pub const Decoder = struct {
         errdefer list.deinit(d.gpa);
         while (true) {
             try list.append(d.gpa, try d.value(Child));
-            switch (try d.peekByte()) {
-                ',' => d.advance(1),
-                ']' => {
-                    d.advance(1);
-                    break;
-                },
-                else => return error.SyntaxError,
-            }
+            if (!try d.nextItem(']')) break;
         }
         if (sentinel) |s| return list.toOwnedSliceSentinel(d.gpa, s);
         return list.toOwnedSlice(d.gpa);
@@ -1090,14 +1142,14 @@ pub const Decoder = struct {
         }
     }
 
-    fn object(d: *Decoder, comptime T: type) DecodeError!T {
+    fn structValue(d: *Decoder, comptime T: type) DecodeError!T {
         try d.expectValueStart('{');
         try d.pushDepth();
         defer d.depth -= 1;
         return d.objectMembers(T, comptime json.structOptions(T), false);
     }
 
-    /// Decodes object members into `T`, from the current position through the
+    /// Decodes the remaining members of an object into `T`, through the
     /// closing `}`.
     ///
     /// `continuing` says the caller has already consumed a member of this
@@ -1115,32 +1167,15 @@ pub const Decoder = struct {
         var result: T = undefined;
         var seen = std.bit_set.StaticBitSet(fields.len).empty;
 
-        const has_members = if (continuing) switch (try d.peekByte()) {
-            ',' => blk: {
-                d.advance(1);
-                break :blk true;
-            },
-            '}' => blk: {
-                d.advance(1);
-                break :blk false;
-            },
-            else => return error.SyntaxError,
-        } else blk: {
-            if (try d.peekByte() == '}') {
-                d.advance(1);
-                break :blk false;
-            }
-            break :blk true;
-        };
-
-        if (has_members) {
+        {
             // Producers emit fields in a stable order, so the next member is
             // almost always the next field. Its whole key token - quote, name,
             // quote, colon - is comptime-known, so try matching it outright
             // before falling back to reading the key as a string and searching
             // for it. A miss costs one failed compare and is always correct.
             var next_field: usize = 0;
-            while (true) {
+            var more = if (continuing) try d.nextItem('}') else try d.firstItem('}');
+            while (more) : (more = try d.nextItem('}')) {
                 var matched = false;
 
                 if (comptime fields.len > 0) {
@@ -1183,15 +1218,6 @@ pub const Decoder = struct {
                             return error.UnknownField;
                         try d.skipValue();
                     }
-                }
-
-                switch (try d.peekByte()) {
-                    ',' => d.advance(1),
-                    '}' => {
-                        d.advance(1);
-                        break;
-                    },
-                    else => return error.SyntaxError,
                 }
             }
         }
@@ -1300,45 +1326,21 @@ pub const Decoder = struct {
                 try d.pushDepth();
                 defer d.depth -= 1;
                 d.advance(1);
-                if (try d.peekByte() == '}') {
-                    d.advance(1);
-                    return;
-                }
-                while (true) {
+                var more = try d.firstItem('}');
+                while (more) : (more = try d.nextItem('}')) {
                     if (try d.peekByte() != '"') return error.SyntaxError;
                     d.advance(1);
                     try d.stringBody(null);
                     try d.expectByte(':');
                     try d.skipValue();
-                    switch (try d.peekByte()) {
-                        ',' => d.advance(1),
-                        '}' => {
-                            d.advance(1);
-                            return;
-                        },
-                        else => return error.SyntaxError,
-                    }
                 }
             },
             '[' => {
                 try d.pushDepth();
                 defer d.depth -= 1;
                 d.advance(1);
-                if (try d.peekByte() == ']') {
-                    d.advance(1);
-                    return;
-                }
-                while (true) {
-                    try d.skipValue();
-                    switch (try d.peekByte()) {
-                        ',' => d.advance(1),
-                        ']' => {
-                            d.advance(1);
-                            return;
-                        },
-                        else => return error.SyntaxError,
-                    }
-                }
+                var more = try d.firstItem(']');
+                while (more) : (more = try d.nextItem(']')) try d.skipValue();
             },
             '"' => {
                 d.advance(1);
@@ -1369,6 +1371,93 @@ pub const Decoder = struct {
         if (d.depth > max_depth) return error.DepthLimitExceeded;
     }
 };
+
+/// What `Decoder.peek` sees coming.
+pub const Kind = enum { null, bool, number, string, array, object };
+
+/// Reads an object one member at a time, from `Decoder.object`. After each
+/// key, read the member's value with the decoder, by `value`, `skipValue`,
+/// `object` or `array`, before asking for the next key. A value read with a
+/// reader of its own has to be read to its end first; asking for the next key
+/// before that is a bug in the caller, and panics.
+pub const ObjectReader = struct {
+    decoder: *Decoder,
+    /// The decoder's depth inside this object.
+    depth: u16,
+    state: ReaderState = .first,
+
+    /// The next member's key, with the `:` after it consumed, or null once
+    /// the closing `}` is. The key is allocated with the decoder's `gpa` and
+    /// belongs to the caller.
+    pub fn next(it: *ObjectReader) DecodeError!?[]const u8 {
+        if (!try it.nextMember()) return null;
+        const d = it.decoder;
+        if (try d.peekByte() != '"') return error.SyntaxError;
+        const key = try d.string(null);
+        try d.expectByte(':');
+        return key;
+    }
+
+    /// Skips the members not read yet, through the closing `}`. Call it
+    /// where `next` would go, to stop reading early.
+    pub fn skipRest(it: *ObjectReader) DecodeError!void {
+        const d = it.decoder;
+        while (try it.nextMember()) {
+            if (try d.peekByte() != '"') return error.SyntaxError;
+            d.advance(1);
+            try d.stringBody(null);
+            try d.expectByte(':');
+            try d.skipValue();
+        }
+    }
+
+    fn nextMember(it: *ObjectReader) DecodeError!bool {
+        return readerStep(it, '}');
+    }
+};
+
+/// Reads an array one item at a time, from `Decoder.array`. Each time `next`
+/// returns true, read the item with the decoder, by `value`, `skipValue`,
+/// `object` or `array`, to its end.
+pub const ArrayReader = struct {
+    decoder: *Decoder,
+    /// The decoder's depth inside this array.
+    depth: u16,
+    state: ReaderState = .first,
+
+    /// Whether another item follows. False once the closing `]` is consumed.
+    pub fn next(it: *ArrayReader) DecodeError!bool {
+        return readerStep(it, ']');
+    }
+
+    /// Skips the items not read yet, through the closing `]`. Call it where
+    /// `next` would go, to stop reading early.
+    pub fn skipRest(it: *ArrayReader) DecodeError!void {
+        while (try it.next()) try it.decoder.skipValue();
+    }
+};
+
+const ReaderState = enum { first, more, done };
+
+fn readerStep(it: anytype, comptime close: u8) DecodeError!bool {
+    if (it.state == .done) return false;
+    const d = it.decoder;
+    // A nested reader left unfinished would otherwise have its `close` read
+    // as this one's, and the rest of its members as members of this object.
+    if (d.depth != it.depth) @panic("json: a reader was asked for more before the value inside it was read to its end");
+    const more = switch (it.state) {
+        .first => try d.firstItem(close),
+        .more => try d.nextItem(close),
+        .done => unreachable,
+    };
+    if (more) {
+        it.state = .more;
+    } else {
+        it.state = .done;
+        d.depth -= 1;
+    }
+    return more;
+}
 
 fn jsonKey(comptime T: type, comptime field_name: []const u8) []const u8 {
     const options = comptime json.structOptions(T);
