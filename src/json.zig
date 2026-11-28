@@ -18,6 +18,9 @@ pub const DecodeError = decode_mod.DecodeError;
 pub const SliceDecodeError = decode_mod.SliceDecodeError;
 pub const DecodeOptions = decode_mod.DecodeOptions;
 pub const Decoder = decode_mod.Decoder;
+pub const Kind = decode_mod.Kind;
+pub const ObjectReader = decode_mod.ObjectReader;
+pub const ArrayReader = decode_mod.ArrayReader;
 pub const max_depth = decode_mod.max_depth;
 
 pub const StructOptions = struct {

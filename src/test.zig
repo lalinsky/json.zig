@@ -884,6 +884,223 @@ test "custom jsonWrite and jsonRead" {
     try testing.expectEqual(@as(f64, 3), w.at.y);
 }
 
+/// The map example from the README.
+const Scores = struct {
+    map: std.StringHashMapUnmanaged(u32),
+
+    pub fn jsonRead(decoder: *json.Decoder) !Scores {
+        var map: std.StringHashMapUnmanaged(u32) = .empty;
+        var members = try decoder.object();
+        while (try members.next()) |key| {
+            try map.put(decoder.gpa, key, try decoder.value(u32));
+        }
+        return .{ .map = map };
+    }
+};
+
+/// The peek example from the README.
+const UserRef = union(enum) {
+    id: u64,
+    name: []const u8,
+
+    pub fn jsonRead(decoder: *json.Decoder) !UserRef {
+        return switch (try decoder.peek()) {
+            .number => .{ .id = try decoder.value(u64) },
+            .string => .{ .name = try decoder.value([]const u8) },
+            else => error.UnexpectedToken,
+        };
+    }
+};
+
+test "a jsonRead can read an object as a map" {
+    const doc =
+        \\{ "scores": { "alice" : 3, "bob":5 ,"cé":0}, "n": 1 }
+    ;
+    const T = struct { scores: Scores, n: u8 };
+    for ([_]usize{ 8, 9, 16, 64 }) |buffer_len| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var buffer: [64]u8 = undefined;
+        var trickle = TrickleReader.init(buffer[0..buffer_len], doc);
+        const v = try json.decodeLeaky(T, arena.allocator(), &trickle.reader, .{});
+        try testing.expectEqual(@as(u32, 3), v.scores.map.count());
+        try testing.expectEqual(@as(u32, 5), v.scores.map.get("bob").?);
+        try testing.expectEqual(@as(u32, 0), v.scores.map.get("c\u{e9}").?);
+        try testing.expectEqual(@as(u8, 1), v.n);
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const empty = try json.decodeFromSliceLeaky(Scores, arena.allocator(), "{ }", .{});
+    try testing.expectEqual(@as(u32, 0), empty.map.count());
+}
+
+test "a jsonRead can peek at the kind of value" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const refs = try json.decodeFromSliceLeaky([]const UserRef, a, "[7, \"ann\"]", .{});
+    try testing.expectEqual(@as(u64, 7), refs[0].id);
+    try testing.expectEqualStrings("ann", refs[1].name);
+    try testing.expectError(error.UnexpectedToken, json.decodeFromSliceLeaky(UserRef, a, "true", .{}));
+    try testing.expectError(error.SyntaxError, json.decodeFromSliceLeaky(UserRef, a, "x", .{}));
+    try testing.expectError(error.UnexpectedEndOfInput, json.decodeFromSliceLeaky(UserRef, a, " ", .{}));
+}
+
+test "peek names every kind" {
+    const cases = [_]struct { doc: []const u8, kind: json.Kind }{
+        .{ .doc = " {}", .kind = .object },
+        .{ .doc = "[]", .kind = .array },
+        .{ .doc = "\"\"", .kind = .string },
+        .{ .doc = "-1", .kind = .number },
+        .{ .doc = "0", .kind = .number },
+        .{ .doc = "true", .kind = .bool },
+        .{ .doc = "false", .kind = .bool },
+        .{ .doc = "null", .kind = .null },
+    };
+    for (cases) |case| {
+        var reader: std.Io.Reader = .fixed(case.doc);
+        var d: json.Decoder = .{ .reader = &reader, .gpa = std.testing.allocator };
+        try testing.expectEqual(case.kind, try d.peek());
+        // Peeking consumes nothing but whitespace, so the value still reads.
+        try d.skipValue();
+        try d.endOfDocument();
+    }
+}
+
+test "object and array readers nest, and keep the depth balanced" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var reader: std.Io.Reader = .fixed(
+        \\{"a":[[1,2],[]],"b":{"skip":[true,{}]},"c":[]}
+    );
+    var d: json.Decoder = .{ .reader = &reader, .gpa = arena.allocator() };
+
+    var sum: u32 = 0;
+    var keys: u32 = 0;
+    var members = try d.object();
+    while (try members.next()) |key| {
+        keys += 1;
+        if (std.mem.eql(u8, key, "a")) {
+            var outer = try d.array();
+            while (try outer.next()) {
+                var inner = try d.array();
+                while (try inner.next()) sum += try d.value(u32);
+            }
+            try testing.expect(!try outer.next());
+        } else {
+            try d.skipValue();
+        }
+    }
+    try testing.expectEqual(null, try members.next());
+    try testing.expectEqual(@as(u32, 3), keys);
+    try testing.expectEqual(@as(u32, 3), sum);
+    try testing.expectEqual(@as(u16, 0), d.depth);
+    try d.endOfDocument();
+}
+
+test "skipRest stops reading early" {
+    // Reads only `id`, from an object whose other members come in any order.
+    const Id = struct {
+        id: u32,
+
+        pub fn jsonRead(decoder: *json.Decoder) !@This() {
+            var members = try decoder.object();
+            while (try members.next()) |key| {
+                if (std.mem.eql(u8, key, "id")) {
+                    const id = try decoder.value(u32);
+                    try members.skipRest();
+                    return .{ .id = id };
+                }
+                try decoder.skipValue();
+            }
+            return error.MissingField;
+        }
+    };
+    // Takes the first item only.
+    const First = struct {
+        n: u32,
+
+        pub fn jsonRead(decoder: *json.Decoder) !@This() {
+            var items = try decoder.array();
+            if (!try items.next()) return error.UnexpectedToken;
+            const n = try decoder.value(u32);
+            try items.skipRest();
+            return .{ .n = n };
+        }
+    };
+    const T = struct { a: Id, b: First, c: u8 };
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const v = try json.decodeFromSliceLeaky(T, arena.allocator(),
+        \\{"a":{"x":[1],"id":4,"y":{"z":2}},"b":[5,[6],{"q":7}],"c":9}
+    , .{});
+    try testing.expectEqual(@as(u32, 4), v.a.id);
+    try testing.expectEqual(@as(u32, 5), v.b.n);
+    try testing.expectEqual(@as(u8, 9), v.c);
+    try testing.expectError(error.SyntaxError, json.decodeFromSliceLeaky(T, arena.allocator(),
+        \\{"a":{"id":4,"y":},"b":[5],"c":9}
+    , .{}));
+}
+
+test "readers reject malformed objects and arrays" {
+    const Keys = struct {
+        fn read(doc: []const u8) !void {
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            var reader: std.Io.Reader = .fixed(doc);
+            var d: json.Decoder = .{ .reader = &reader, .gpa = arena.allocator() };
+            var members = try d.object();
+            while (try members.next()) |_| try d.skipValue();
+        }
+    };
+    try testing.expectError(error.SyntaxError, Keys.read("{\"a\":1,}"));
+    try testing.expectError(error.SyntaxError, Keys.read("{1:2}"));
+    try testing.expectError(error.SyntaxError, Keys.read("{\"a\" 1}"));
+    try testing.expectError(error.SyntaxError, Keys.read("{\"a\":1 \"b\":2}"));
+    try testing.expectError(error.SyntaxError, Keys.read("{,}"));
+    try testing.expectError(error.UnexpectedToken, Keys.read("[1]"));
+    try testing.expectError(error.SyntaxError, Keys.read("x"));
+    try testing.expectError(error.UnexpectedEndOfInput, Keys.read("{\"a\":1"));
+
+    const Items = struct {
+        fn read(doc: []const u8) !void {
+            var reader: std.Io.Reader = .fixed(doc);
+            var d: json.Decoder = .{ .reader = &reader, .gpa = std.testing.allocator };
+            var items = try d.array();
+            while (try items.next()) try d.skipValue();
+        }
+    };
+    try testing.expectError(error.SyntaxError, Items.read("[1,]"));
+    try testing.expectError(error.SyntaxError, Items.read("[1 2]"));
+    try testing.expectError(error.SyntaxError, Items.read("[,1]"));
+    try testing.expectError(error.UnexpectedToken, Items.read("{}"));
+    try testing.expectError(error.UnexpectedEndOfInput, Items.read("[1,"));
+}
+
+test "readers count toward max_depth" {
+    const Nested = struct {
+        fn read(d: *json.Decoder) json.DecodeError!void {
+            var items = try d.array();
+            while (try items.next()) try read(d);
+        }
+    };
+    var buf: [2 * (json.max_depth + 1)]u8 = undefined;
+    for ([_]usize{ json.max_depth, json.max_depth + 1 }) |levels| {
+        @memset(buf[0..levels], '[');
+        @memset(buf[levels..][0..levels], ']');
+        var reader: std.Io.Reader = .fixed(buf[0 .. 2 * levels]);
+        var d: json.Decoder = .{ .reader = &reader, .gpa = std.testing.allocator };
+        if (levels <= json.max_depth) {
+            try Nested.read(&d);
+        } else {
+            try testing.expectError(error.DepthLimitExceeded, Nested.read(&d));
+        }
+    }
+}
+
 // ------------------------------------------------------------ review fixes
 
 test "skipped values must be well formed" {
