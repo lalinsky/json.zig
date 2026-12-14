@@ -2050,6 +2050,32 @@ test "Value respects max_depth" {
     }
 }
 
+test "the number length limit does not depend on what follows or on buffering" {
+    const a = std.testing.allocator;
+    const all: [json.max_number_len + 1]u8 = @splat('1');
+    const digits: []const u8 = &all;
+    const at_limit = digits[0..json.max_number_len];
+    // A whole slice is read straight out of the buffer; a trickling reader
+    // makes the number straddle fills. A number on its own ends the input,
+    // one followed by a space or a bracket does not.
+    inline for (.{ "{s}", "{s} ", "[{s}]", "[{s} ]" }) |shape| {
+        const ok = std.fmt.comptimePrint(shape, .{at_limit});
+        const too_long = std.fmt.comptimePrint(shape, .{digits});
+        const T = if (shape[0] == '[') []const json.Value else json.Value;
+
+        const decoded = try json.decodeFromSlice(T, a, ok, .{});
+        decoded.deinit();
+        try testing.expectError(error.NumberTooLong, json.decodeFromSlice(T, a, too_long, .{}));
+        try testing.expectError(error.NumberTooLong, json.decodeFromSlice(if (shape[0] == '[') []const f64 else f64, a, too_long, .{}));
+
+        var buffer: [16]u8 = undefined;
+        var trickle = TrickleReader.init(&buffer, ok);
+        (try json.decode(T, a, &trickle.reader, .{})).deinit();
+        trickle = TrickleReader.init(&buffer, too_long);
+        try testing.expectError(error.NumberTooLong, json.decode(T, a, &trickle.reader, .{}));
+    }
+}
+
 test "Decoder.number returns the text of a number" {
     const NumberText = struct {
         text: []const u8,

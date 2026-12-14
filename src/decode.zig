@@ -597,6 +597,9 @@ pub const Decoder = struct {
         const window = r.buffer[r.seek..r.end];
         if (numberEnd(window, 0)) |end| {
             @branchHint(.likely);
+            // The same limit as below, so whether a number fits does not
+            // depend on what follows it or on how the reader was filled.
+            if (end > buf.len) return error.NumberTooLong;
             r.seek += end;
             return window[0..end];
         }
@@ -735,6 +738,7 @@ pub const Decoder = struct {
             if (fastFloat(T, r.buffer[r.seek..r.end])) |hit| {
                 @branchHint(.likely);
                 if (hit.invalid) return error.InvalidNumber;
+                if (hit.len > max_number_len) return error.NumberTooLong;
                 if (hit.value) |v| {
                     r.seek += hit.len;
                     return v;

@@ -310,8 +310,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const y_total = y_pass + countPrefix(failures.items, 'y');
-    const n_total = n_pass + countPrefix(failures.items, 'n');
+    // Counted from the cases, not the failures: one case can fail in more
+    // than one pass.
+    const y_total = countPrefix(names.items, 'y');
+    const n_total = countPrefix(names.items, 'n');
 
     std.debug.print(
         \\JSONTestSuite: {d} cases
@@ -345,10 +347,10 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn countPrefix(failures: []const Failure, prefix: u8) usize {
+fn countPrefix(names: []const []const u8, prefix: u8) usize {
     var n: usize = 0;
-    for (failures) |f| {
-        if (f.name[0] == prefix) n += 1;
+    for (names) |name| {
+        if (name[0] == prefix) n += 1;
     }
     return n;
 }

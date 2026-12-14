@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A tuple is no longer accepted as the payload of an `as_tagged` union variant, since its elements have no names to hoist. It used to be flattened into members named `"0"`, `"1"` and so on
 
 ### Fixed
+- A number longer than `json.max_number_len` is `error.NumberTooLong` wherever it is. A float, or any number read whole out of the reader's buffer, used to get past the limit
 - Decoding into a sentinel-terminated array such as `[3:0]u8` left the sentinel undefined
 - Encoding a value of a non-exhaustive enum that has no named tag panicked. It is now written as its integer
 - A JSON array too short for the fixed-size array it was decoded into was reported as `error.InvalidNumber` when the elements are numbers or optional numbers. It is now `error.UnexpectedToken`, as for other element types and for tuples
