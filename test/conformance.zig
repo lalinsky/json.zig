@@ -6,10 +6,11 @@
 //!   n_*  must be rejected
 //!   i_*  implementation-defined; behaviour is reported, nothing is asserted
 //!
-//! Each case runs through two entry points. `validate` takes documents of any
-//! shape. The typed pass decodes into a set of candidate Zig types: a `y_`
+//! Each case runs through three entry points. `validate` takes documents of
+//! any shape. The typed pass decodes into a set of candidate Zig types: a `y_`
 //! case passes if any candidate accepts it, an `n_` case only if every
-//! candidate refuses.
+//! candidate refuses. The `json.Value` pass decodes every case into a
+//! `json.Value`, which has to accept every `y_` case and refuse every `n_` one.
 
 const std = @import("std");
 const json = @import("json");
@@ -173,14 +174,26 @@ fn decodeAsRecordedType(gpa: std.mem.Allocator, name: []const u8, bytes: []const
     return null;
 }
 
+/// Decodes `bytes` into a `json.Value`.
+fn decodeAsValue(gpa: std.mem.Allocator, bytes: []const u8) json.SliceDecodeError!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try json.decodeFromSliceLeaky(json.Value, arena.allocator(), bytes, .{});
+}
+
 /// True if any concrete shape decodes `bytes` without error.
-fn anyTypeDecodes(gpa: std.mem.Allocator, bytes: []const u8) bool {
+/// Running out of memory is returned, not taken as a refusal, since it says
+/// nothing about the document.
+fn anyTypeDecodes(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
     inline for (reject_candidates) |T| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         if (json.decodeFromSliceLeaky(T, arena.allocator(), bytes, .{})) |_| {
             return true;
-        } else |_| {}
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
     }
     return false;
 }
@@ -215,6 +228,8 @@ pub fn main(init: std.process.Init) !void {
     var typed_y: usize = 0;
     var typed_y_unmatched: usize = 0;
     var typed_n_pass: usize = 0;
+    var value_y: usize = 0;
+    var value_n: usize = 0;
     var i_accepted: usize = 0;
     var i_rejected: usize = 0;
     var failures: std.ArrayList(Failure) = .empty;
@@ -240,13 +255,36 @@ pub fn main(init: std.process.Init) !void {
                     typed_y_unmatched += 1;
                 }
             },
-            'n' => if (anyTypeDecodes(gpa, bytes)) {
+            'n' => if (try anyTypeDecodes(gpa, bytes)) {
                 try failures.append(gpa, .{
                     .name = name,
                     .detail = "typed decode accepted a document that must be rejected",
                 });
             } else {
                 typed_n_pass += 1;
+            },
+            else => {},
+        }
+
+        const as_value = decodeAsValue(gpa, bytes);
+        switch (name[0]) {
+            'y' => if (as_value) |_| {
+                value_y += 1;
+            } else |err| {
+                try failures.append(gpa, .{
+                    .name = name,
+                    .detail = try std.fmt.allocPrint(gpa, "json.Value decode failed with {t}", .{err}),
+                });
+            },
+            'n' => if (as_value) |_| {
+                try failures.append(gpa, .{
+                    .name = name,
+                    .detail = "json.Value accepted a document that must be rejected",
+                });
+            } else |err| switch (err) {
+                // Says nothing about the document, so it is not a rejection.
+                error.OutOfMemory => return err,
+                else => value_n += 1,
             },
             else => {},
         }
@@ -279,8 +317,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const y_total = y_pass + countPrefix(failures.items, 'y');
-    const n_total = n_pass + countPrefix(failures.items, 'n');
+    // Counted from the cases, not the failures: one case can fail in more
+    // than one pass.
+    const y_total = countPrefix(names.items, 'y');
+    const n_total = countPrefix(names.items, 'n');
 
     std.debug.print(
         \\JSONTestSuite: {d} cases
@@ -290,12 +330,16 @@ pub fn main(init: std.process.Init) !void {
         \\typed decode into real Zig types
         \\  y_ decoded:        {d}/{d} as their own type
         \\  n_ refused by all: {d}/{d}
+        \\decode into json.Value
+        \\  y_ accepted:       {d}/{d}
+        \\  n_ rejected:       {d}/{d}
         \\
     , .{
         names.items.len, y_pass,  y_total,
         n_pass,          n_total, i_accepted,
         i_rejected,      typed_y, y_total,
-        typed_n_pass,    n_total,
+        typed_n_pass,    n_total, value_y,
+        y_total,         value_n, n_total,
     });
 
     if (typed_y_unmatched != 0) {
@@ -310,10 +354,10 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn countPrefix(failures: []const Failure, prefix: u8) usize {
+fn countPrefix(names: []const []const u8, prefix: u8) usize {
     var n: usize = 0;
-    for (failures) |f| {
-        if (f.name[0] == prefix) n += 1;
+    for (names) |name| {
+        if (name[0] == prefix) n += 1;
     }
     return n;
 }

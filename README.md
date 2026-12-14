@@ -3,7 +3,8 @@
 Static JSON encoding and decoding for Zig, driven by your types. Designed to be used for APIs with strict schemas.
 
 Everything is comptime-specialized into the type being encoded or decoded:
-there is no `Value`, no tokenizer, and no runtime schema. Encoding writes to a
+there is no tokenizer and no runtime schema. For the parts of a document that
+have no fixed shape, there is `json.Value`. Encoding writes to a
 `std.Io.Writer` and decoding reads from a `std.Io.Reader`, so both work against
 sockets and files, not only complete buffers. Due to the static nature, it's much
 faster than `std.json`, especially at decoding.
@@ -252,6 +253,10 @@ const UserRef = union(enum) {
 
 Objects and arrays read this way count toward the depth limit like any other.
 
+`decoder.number(&buf)` reads a number and returns its text, for parsing it
+into something `value` cannot, such as a big integer. `buf` is a
+`[json.max_number_len]u8`, and the text is only valid until the next read.
+
 `error.ReadFailed` from `jsonRead` means the decoder's own reader failed. A `jsonRead` that reads
 from another reader, such as a decompressor, has to return a different error when that one fails.
 
@@ -270,6 +275,7 @@ from another reader, such as a decompressor, has to return a different error whe
 | enums | string naming the tag (see below) |
 | tagged unions | one-member object, or flattened (see below) |
 | `void` | `null` |
+| `json.Value` | any value |
 
 Sentinel-terminated arrays and slices, such as `[:0]const u8`, map the same
 way as their plain counterparts, and get their sentinel when decoded.
@@ -284,6 +290,21 @@ decodes to that tag. Numbers outside the tag type are `error.Overflow`.
 Encoding a NaN or infinity as `null` matches what JavaScript's
 `JSON.stringify` does. Pass `.{ .non_finite = .fail }` to
 `encodeWithOptions` to get `error.NonFiniteFloat` instead.
+
+`json.Value` is for JSON with no fixed shape, laid out like `std.json.Value`:
+a union of `null`, `bool`, `integer` (`i64`), `float` (`f64`),
+`number_string`, `string`, `array` (`std.ArrayList(json.Value)`) and `object`
+(`std.StringArrayHashMapUnmanaged(json.Value)`). It can be decoded on its own,
+or be one field of a struct whose other fields are fixed, such as a
+`payload: json.Value` next to an `id` and a `kind`. A number with no fraction
+or exponent that fits an `i64` is an `integer`, any other number is a `float`,
+and a number neither can hold, such as an integer past `i64` or `1e400`, is a
+`number_string`, kept and written back exactly as it was. `-0` is a `float`,
+since only a float keeps the sign. A `float` is always written with a fraction
+or an exponent, such as `1.0` or `1e20`, so that it decodes as a `float`
+again. Objects keep their members in order, and when a key appears more than
+once, the last value wins, as with `JSON.parse`. A `Value` has no `deinit` of
+its own, so decode it with `decode` or into an arena.
 
 Strings are validated as UTF-8 on the way in, so a decoded `[]const u8` is
 always well-formed. Pure-ASCII strings do not pay for the check: the scan
@@ -301,9 +322,9 @@ of the reader's buffer when the value is already there.
 
 ## Limitations
 
-There is no `Value` type, and no built-in support for maps or untagged
-unions. A `jsonRead` can read any of them with `object`, `array` and `peek`,
-as shown above. Comments and trailing commas in input are rejected.
+There is no built-in support for maps or untagged unions. A `jsonRead` can
+read either with `object`, `array` and `peek`, as shown above, and
+`json.Value` takes any shape at all. Comments and trailing commas in input are rejected.
 
 Nesting deeper than 256 levels is rejected.
 
@@ -312,9 +333,9 @@ Nesting deeper than 256 levels is rejected.
 `zig build conformance` runs [JSONTestSuite][suite], the standard suite for
 RFC 8259 parsers. All 95 must-accept and 188 must-reject cases pass.
 
-Every case runs twice: once through `validate`, and once decoded into real Zig
-types. For the must-reject cases, every candidate type has to refuse the
-document.
+Every case runs three times: through `validate`, decoded into real Zig types,
+and decoded into a `json.Value`. For the must-reject cases, every candidate
+type has to refuse the document, and so does `json.Value`.
 
 Of the 35 cases the suite leaves implementation-defined, this library rejects
 invalid UTF-8, malformed `\u` surrogate pairs, UTF-16 input, byte-order marks,

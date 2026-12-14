@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Encoder.object()` and `Encoder.array()`, which write an object or array one member or item at a time and put in the commas between them
 - `Decoder.object()` and `Decoder.array()`, which read an object or array one member or item at a time, and `Decoder.peek()`, which tells what kind of value comes next. A `jsonRead` can use them to read maps, or values that come in more than one form
 
+- `json.Value`, for JSON of any shape, laid out like `std.json.Value`. It decodes and encodes like any other type, so it can also be one field of an otherwise fixed struct
+- `Decoder.number()`, which reads a number and returns its text, for a `jsonRead` that parses it some other way
+
 ### Changed
 - `Encoder.beginObject`, `endObject`, `beginArray`, `endArray`, `comma` and `writeKey` are replaced by `Encoder.object()` and `Encoder.array()`. A `jsonWrite` that used them has to switch: `beginObject` becomes `object()`, `writeKey` plus the value becomes `field`, or `key` followed by the value, and `endObject` becomes `end()`. The commas are no longer written by hand
 - Decode errors follow `std.json`'s names. Input that is not well-formed JSON is now `error.SyntaxError`, and `error.UnexpectedToken` only means valid JSON of the wrong kind for the type. A number that does not fit its type is `error.Overflow` instead of `error.NumberOutOfRange`. Code that matched `error.UnexpectedToken` for malformed input has to match `error.SyntaxError` too, and `error.NumberOutOfRange` has to become `error.Overflow`. A string or `null` where a number belongs is `error.UnexpectedToken` rather than `error.InvalidNumber`
@@ -23,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A tuple is no longer accepted as the payload of an `as_tagged` union variant, since its elements have no names to hoist. It used to be flattened into members named `"0"`, `"1"` and so on
 
 ### Fixed
+- A number longer than `json.max_number_len` is `error.NumberTooLong` wherever it is. A float, or any number read whole out of the reader's buffer, used to get past the limit
 - Decoding into a sentinel-terminated array such as `[3:0]u8` left the sentinel undefined
 - Encoding a value of a non-exhaustive enum that has no named tag panicked. It is now written as its integer
 - A JSON array too short for the fixed-size array it was decoded into was reported as `error.InvalidNumber` when the elements are numbers or optional numbers. It is now `error.UnexpectedToken`, as for other element types and for tuples

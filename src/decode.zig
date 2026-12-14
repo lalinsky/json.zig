@@ -567,6 +567,19 @@ pub const Decoder = struct {
         }
     }
 
+    /// Reads the next value as a number and returns its text, checked to be
+    /// a well-formed JSON number, for parsing it some way `value` does not,
+    /// such as into an arbitrary-precision type. The text may point into
+    /// `buf` or into the reader's buffer, so it is only valid until the
+    /// decoder reads again. Text that starts like a number but is not a
+    /// valid one, such as `-` or `01`, is `error.InvalidNumber`, and any
+    /// other kind of value is `error.UnexpectedToken`.
+    pub fn number(d: *Decoder, buf: *[max_number_len]u8) DecodeError![]const u8 {
+        const text = try d.numberSpan(buf);
+        if (!validNumber(text)) return error.InvalidNumber;
+        return text;
+    }
+
     /// Returns the number's bytes as one contiguous span.
     ///
     /// The common case borrows straight out of the reader's buffer; `buf` is
@@ -584,6 +597,9 @@ pub const Decoder = struct {
         const window = r.buffer[r.seek..r.end];
         if (numberEnd(window, 0)) |end| {
             @branchHint(.likely);
+            // The same limit as below, so whether a number fits does not
+            // depend on what follows it or on how the reader was filled.
+            if (end > buf.len) return error.NumberTooLong;
             r.seek += end;
             return window[0..end];
         }
@@ -722,6 +738,7 @@ pub const Decoder = struct {
             if (fastFloat(T, r.buffer[r.seek..r.end])) |hit| {
                 @branchHint(.likely);
                 if (hit.invalid) return error.InvalidNumber;
+                if (hit.len > max_number_len) return error.NumberTooLong;
                 if (hit.value) |v| {
                     r.seek += hit.len;
                     return v;
