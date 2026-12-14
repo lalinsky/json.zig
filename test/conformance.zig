@@ -182,13 +182,18 @@ fn decodeAsValue(gpa: std.mem.Allocator, bytes: []const u8) json.SliceDecodeErro
 }
 
 /// True if any concrete shape decodes `bytes` without error.
-fn anyTypeDecodes(gpa: std.mem.Allocator, bytes: []const u8) bool {
+/// Running out of memory is returned, not taken as a refusal, since it says
+/// nothing about the document.
+fn anyTypeDecodes(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
     inline for (reject_candidates) |T| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         if (json.decodeFromSliceLeaky(T, arena.allocator(), bytes, .{})) |_| {
             return true;
-        } else |_| {}
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
     }
     return false;
 }
@@ -250,7 +255,7 @@ pub fn main(init: std.process.Init) !void {
                     typed_y_unmatched += 1;
                 }
             },
-            'n' => if (anyTypeDecodes(gpa, bytes)) {
+            'n' => if (try anyTypeDecodes(gpa, bytes)) {
                 try failures.append(gpa, .{
                     .name = name,
                     .detail = "typed decode accepted a document that must be rejected",
@@ -276,8 +281,10 @@ pub fn main(init: std.process.Init) !void {
                     .name = name,
                     .detail = "json.Value accepted a document that must be rejected",
                 });
-            } else |_| {
-                value_n += 1;
+            } else |err| switch (err) {
+                // Says nothing about the document, so it is not a rejection.
+                error.OutOfMemory => return err,
+                else => value_n += 1,
             },
             else => {},
         }
