@@ -6,10 +6,11 @@
 //!   n_*  must be rejected
 //!   i_*  implementation-defined; behaviour is reported, nothing is asserted
 //!
-//! Each case runs through two entry points. `validate` takes documents of any
-//! shape. The typed pass decodes into a set of candidate Zig types: a `y_`
+//! Each case runs through three entry points. `validate` takes documents of
+//! any shape. The typed pass decodes into a set of candidate Zig types: a `y_`
 //! case passes if any candidate accepts it, an `n_` case only if every
-//! candidate refuses.
+//! candidate refuses. The `json.Value` pass decodes every case into a
+//! `json.Value`, which has to accept every `y_` case and refuse every `n_` one.
 
 const std = @import("std");
 const json = @import("json");
@@ -173,6 +174,13 @@ fn decodeAsRecordedType(gpa: std.mem.Allocator, name: []const u8, bytes: []const
     return null;
 }
 
+/// Decodes `bytes` into a `json.Value`.
+fn decodeAsValue(gpa: std.mem.Allocator, bytes: []const u8) json.SliceDecodeError!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try json.decodeFromSliceLeaky(json.Value, arena.allocator(), bytes, .{});
+}
+
 /// True if any concrete shape decodes `bytes` without error.
 fn anyTypeDecodes(gpa: std.mem.Allocator, bytes: []const u8) bool {
     inline for (reject_candidates) |T| {
@@ -215,6 +223,8 @@ pub fn main(init: std.process.Init) !void {
     var typed_y: usize = 0;
     var typed_y_unmatched: usize = 0;
     var typed_n_pass: usize = 0;
+    var value_y: usize = 0;
+    var value_n: usize = 0;
     var i_accepted: usize = 0;
     var i_rejected: usize = 0;
     var failures: std.ArrayList(Failure) = .empty;
@@ -247,6 +257,27 @@ pub fn main(init: std.process.Init) !void {
                 });
             } else {
                 typed_n_pass += 1;
+            },
+            else => {},
+        }
+
+        const as_value = decodeAsValue(gpa, bytes);
+        switch (name[0]) {
+            'y' => if (as_value) |_| {
+                value_y += 1;
+            } else |err| {
+                try failures.append(gpa, .{
+                    .name = name,
+                    .detail = try std.fmt.allocPrint(gpa, "json.Value decode failed with {t}", .{err}),
+                });
+            },
+            'n' => if (as_value) |_| {
+                try failures.append(gpa, .{
+                    .name = name,
+                    .detail = "json.Value accepted a document that must be rejected",
+                });
+            } else |_| {
+                value_n += 1;
             },
             else => {},
         }
@@ -290,12 +321,16 @@ pub fn main(init: std.process.Init) !void {
         \\typed decode into real Zig types
         \\  y_ decoded:        {d}/{d} as their own type
         \\  n_ refused by all: {d}/{d}
+        \\decode into json.Value
+        \\  y_ accepted:       {d}/{d}
+        \\  n_ rejected:       {d}/{d}
         \\
     , .{
         names.items.len, y_pass,  y_total,
         n_pass,          n_total, i_accepted,
         i_rejected,      typed_y, y_total,
-        typed_n_pass,    n_total,
+        typed_n_pass,    n_total, value_y,
+        y_total,         value_n, n_total,
     });
 
     if (typed_y_unmatched != 0) {

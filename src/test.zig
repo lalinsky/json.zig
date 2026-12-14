@@ -1847,3 +1847,299 @@ test "max_depth counts containers, also when skipped" {
         }
     }
 }
+
+// -------------------------------------------------------------------- Value
+
+test "Value decodes every kind" {
+    const doc =
+        \\{"n":null,"t":true,"f":false,"i":-42,"x":1.5,"s":"h\u00e9","a":[1,[]],"o":{}}
+    ;
+    const decoded = try json.decodeFromSlice(json.Value, std.testing.allocator, doc, .{});
+    defer decoded.deinit();
+    const o = decoded.value.object;
+
+    try testing.expectEqual(@as(usize, 8), o.count());
+    try testing.expectEqualStrings("n", o.keys()[0]);
+    try testing.expectEqualStrings("o", o.keys()[7]);
+    try testing.expect(o.get("n").? == .null);
+    try testing.expectEqual(true, o.get("t").?.bool);
+    try testing.expectEqual(false, o.get("f").?.bool);
+    try testing.expectEqual(@as(i64, -42), o.get("i").?.integer);
+    try testing.expectEqual(@as(f64, 1.5), o.get("x").?.float);
+    try testing.expectEqualStrings("h\u{e9}", o.get("s").?.string);
+    const a = o.get("a").?.array.items;
+    try testing.expectEqual(@as(usize, 2), a.len);
+    try testing.expectEqual(@as(i64, 1), a[0].integer);
+    try testing.expectEqual(@as(usize, 0), a[1].array.items.len);
+    try testing.expectEqual(@as(usize, 0), o.get("o").?.object.count());
+}
+
+test "Value numbers follow std.json" {
+    const Case = struct { doc: []const u8, want: json.Value };
+    const cases = [_]Case{
+        .{ .doc = "0", .want = .{ .integer = 0 } },
+        .{ .doc = "-0", .want = .{ .float = -0.0 } },
+        .{ .doc = "-0.0", .want = .{ .float = -0.0 } },
+        .{ .doc = "9223372036854775807", .want = .{ .integer = std.math.maxInt(i64) } },
+        .{ .doc = "-9223372036854775808", .want = .{ .integer = std.math.minInt(i64) } },
+        .{ .doc = "9223372036854775808", .want = .{ .number_string = "9223372036854775808" } },
+        .{ .doc = "1.0", .want = .{ .float = 1.0 } },
+        .{ .doc = "1e2", .want = .{ .float = 100.0 } },
+        .{ .doc = "-2.5E-3", .want = .{ .float = -2.5e-3 } },
+        .{ .doc = "1e400", .want = .{ .number_string = "1e400" } },
+        .{ .doc = "1e-400", .want = .{ .float = 0.0 } },
+    };
+    for (cases) |c| {
+        const decoded = try json.decodeFromSlice(json.Value, std.testing.allocator, c.doc, .{});
+        defer decoded.deinit();
+        const got = decoded.value;
+        try testing.expectEqual(std.meta.activeTag(c.want), std.meta.activeTag(got));
+        switch (c.want) {
+            .integer => |i| try testing.expectEqual(i, got.integer),
+            // Bit for bit, so that -0.0 is not taken for 0.0.
+            .float => |f| try testing.expectEqual(@as(u64, @bitCast(f)), @as(u64, @bitCast(got.float))),
+            .number_string => |s| try testing.expectEqualStrings(s, got.number_string),
+            else => unreachable,
+        }
+    }
+}
+
+test "Value rejects malformed input" {
+    const a = std.testing.allocator;
+    const Case = struct { doc: []const u8, err: anyerror };
+    const cases = [_]Case{
+        .{ .doc = "", .err = error.UnexpectedEndOfInput },
+        .{ .doc = "[1,]", .err = error.SyntaxError },
+        .{ .doc = "{\"a\" 1}", .err = error.SyntaxError },
+        .{ .doc = "{1:2}", .err = error.SyntaxError },
+        .{ .doc = "01", .err = error.InvalidNumber },
+        .{ .doc = "-", .err = error.InvalidNumber },
+        .{ .doc = "tru", .err = error.UnexpectedEndOfInput },
+        .{ .doc = "nul ", .err = error.SyntaxError },
+        .{ .doc = "[1] 2", .err = error.TrailingData },
+        .{ .doc = "\"\\x\"", .err = error.InvalidEscape },
+    };
+    for (cases) |c| {
+        try testing.expectError(c.err, json.decodeFromSlice(json.Value, a, c.doc, .{}));
+    }
+}
+
+test "Value numbers decode as the kind they were encoded from" {
+    const a = std.testing.allocator;
+    const Case = struct { value: json.Value, text: []const u8 };
+    const cases = [_]Case{
+        .{ .value = .{ .float = 1.0 }, .text = "1.0" },
+        .{ .value = .{ .float = -0.0 }, .text = "-0.0" },
+        .{ .value = .{ .float = 0.0 }, .text = "0.0" },
+        .{ .value = .{ .float = 123.0 }, .text = "123.0" },
+        .{ .value = .{ .float = 0.25 }, .text = "0.25" },
+        .{ .value = .{ .float = 1e16 }, .text = "10000000000000000.0" },
+        .{ .value = .{ .float = 1e20 }, .text = "1e20" },
+        .{ .value = .{ .float = -1.7976931348623157e308 }, .text = "-1.7976931348623157e308" },
+        .{ .value = .{ .float = 1e-7 }, .text = "0.0000001" },
+        .{ .value = .{ .integer = 1 }, .text = "1" },
+        .{ .value = .{ .integer = 0 }, .text = "0" },
+        .{ .value = .{ .number_string = "1e400" }, .text = "1e400" },
+    };
+    for (cases) |c| {
+        const out = try json.encodeAlloc(a, c.value);
+        defer a.free(out);
+        try testing.expectEqualStrings(c.text, out);
+
+        const back = try json.decodeFromSlice(json.Value, a, out, .{});
+        defer back.deinit();
+        try testing.expectEqual(std.meta.activeTag(c.value), std.meta.activeTag(back.value));
+        switch (c.value) {
+            .float => |f| try testing.expectEqual(@as(u64, @bitCast(f)), @as(u64, @bitCast(back.value.float))),
+            .integer => |i| try testing.expectEqual(i, back.value.integer),
+            .number_string => |s| try testing.expectEqualStrings(s, back.value.number_string),
+            else => unreachable,
+        }
+    }
+}
+
+test "Value keeps the last of duplicate keys, in first position" {
+    const decoded = try json.decodeFromSlice(json.Value, std.testing.allocator, "{\"a\":1,\"b\":2,\"a\":3}", .{});
+    defer decoded.deinit();
+    const o = decoded.value.object;
+    try testing.expectEqual(@as(usize, 2), o.count());
+    try testing.expectEqualStrings("a", o.keys()[0]);
+    try testing.expectEqual(@as(i64, 3), o.get("a").?.integer);
+}
+
+test "Value round-trips" {
+    const docs = [_][]const u8{
+        "null",
+        "true",
+        "[]",
+        "{}",
+        "-12",
+        "18446744073709551616",
+        "1e400",
+        "0.25",
+        "\"line\\nbreak \\\"quoted\\\"\"",
+        "{\"z\":[1,2.5,{\"y\":null}],\"a\":\"\\u00e9\",\"m\":{\"k\":[[],{}]}}",
+    };
+    for (docs) |doc| {
+        const decoded = try json.decodeFromSlice(json.Value, std.testing.allocator, doc, .{});
+        defer decoded.deinit();
+        const out = try json.encodeAlloc(std.testing.allocator, decoded.value);
+        defer std.testing.allocator.free(out);
+        // `\u00e9` comes back as the raw UTF-8 bytes.
+        const want = try std.mem.replaceOwned(u8, std.testing.allocator, doc, "\\u00e9", "\u{e9}");
+        defer std.testing.allocator.free(want);
+        try testing.expectEqualStrings(want, out);
+    }
+}
+
+test "Value as a field of a fixed struct" {
+    const Message = struct {
+        id: u32,
+        payload: json.Value,
+        extra: ?json.Value = null,
+    };
+    const doc = "{\"id\":7,\"payload\":{\"kind\":\"click\",\"at\":[3,4]}}";
+    const decoded = try json.decodeFromSlice(Message, std.testing.allocator, doc, .{});
+    defer decoded.deinit();
+    try testing.expectEqual(@as(u32, 7), decoded.value.id);
+    try testing.expectEqualStrings("click", decoded.value.payload.object.get("kind").?.string);
+    try testing.expect(decoded.value.extra == null);
+
+    const out = try json.encodeAlloc(std.testing.allocator, decoded.value);
+    defer std.testing.allocator.free(out);
+    try testing.expectEqualStrings(doc, out);
+
+    // A present `null` for an optional `Value` is the optional's null.
+    const with_null = try json.decodeFromSlice(Message, std.testing.allocator, "{\"id\":1,\"payload\":null,\"extra\":null}", .{});
+    defer with_null.deinit();
+    try testing.expect(with_null.value.payload == .null);
+    try testing.expect(with_null.value.extra == null);
+}
+
+test "Value from a trickling stream at every buffer size" {
+    const doc =
+        \\{"long":"a string longer than any of the buffers it trickles through \u00e9",
+        \\ "big":123456789012345678901234567890,"f":-1.7976931348623157e308,"a":[true,null,{"k":[]}]}
+    ;
+    for ([_]usize{ 8, 9, 16, 32, 200 }) |buffer_len| {
+        var buffer: [200]u8 = undefined;
+        var trickle = TrickleReader.init(buffer[0..buffer_len], doc);
+        const decoded = try json.decode(json.Value, std.testing.allocator, &trickle.reader, .{});
+        defer decoded.deinit();
+        const o = decoded.value.object;
+        try testing.expectEqualStrings("a string longer than any of the buffers it trickles through \u{e9}", o.get("long").?.string);
+        try testing.expectEqualStrings("123456789012345678901234567890", o.get("big").?.number_string);
+        try testing.expectEqual(@as(f64, -1.7976931348623157e308), o.get("f").?.float);
+        try testing.expectEqual(@as(usize, 3), o.get("a").?.array.items.len);
+    }
+}
+
+test "Value respects max_depth" {
+    const a = std.testing.allocator;
+    var buf: [2 * (json.max_depth + 1)]u8 = undefined;
+    for ([_]usize{ json.max_depth, json.max_depth + 1 }) |levels| {
+        var w: std.Io.Writer = .fixed(&buf);
+        for (0..levels) |_| try w.writeByte('[');
+        for (0..levels) |_| try w.writeByte(']');
+        const result = json.decodeFromSlice(json.Value, a, w.buffered(), .{});
+        if (levels <= json.max_depth) {
+            (try result).deinit();
+        } else {
+            try testing.expectError(error.DepthLimitExceeded, result);
+        }
+    }
+}
+
+test "Decoder.number returns the text of a number" {
+    const NumberText = struct {
+        text: []const u8,
+
+        pub fn jsonRead(d: *json.Decoder) json.DecodeError!@This() {
+            var buf: [json.max_number_len]u8 = undefined;
+            return .{ .text = try d.gpa.dupe(u8, try d.number(&buf)) };
+        }
+    };
+    const a = std.testing.allocator;
+
+    // Through every buffer size, so the number straddles fills and is copied
+    // into `buf` instead of borrowed from the reader.
+    const doc = "[123456789012345678901234567890.5e-7,-0,7]";
+    for ([_]usize{ 8, 9, 16, 64 }) |buffer_len| {
+        var buffer: [64]u8 = undefined;
+        var trickle = TrickleReader.init(buffer[0..buffer_len], doc);
+        const decoded = try json.decode([]const NumberText, a, &trickle.reader, .{});
+        defer decoded.deinit();
+        try testing.expectEqual(@as(usize, 3), decoded.value.len);
+        try testing.expectEqualStrings("123456789012345678901234567890.5e-7", decoded.value[0].text);
+        try testing.expectEqualStrings("-0", decoded.value[1].text);
+        try testing.expectEqualStrings("7", decoded.value[2].text);
+    }
+
+    const Case = struct { doc: []const u8, err: anyerror };
+    const cases = [_]Case{
+        .{ .doc = "-", .err = error.InvalidNumber },
+        .{ .doc = "01", .err = error.InvalidNumber },
+        .{ .doc = "1.", .err = error.InvalidNumber },
+        .{ .doc = "\"1\"", .err = error.UnexpectedToken },
+        .{ .doc = "null", .err = error.UnexpectedToken },
+        .{ .doc = "[1]", .err = error.UnexpectedToken },
+    };
+    for (cases) |c| {
+        try testing.expectError(c.err, json.decodeFromSlice(NumberText, a, c.doc, .{}));
+    }
+}
+
+test "Value as a top-level number through a tiny buffer" {
+    const Case = struct { doc: []const u8, want: json.Value };
+    const cases = [_]Case{
+        .{ .doc = "123456789012345678901234567890", .want = .{ .number_string = "123456789012345678901234567890" } },
+        .{ .doc = "-1.5e-10", .want = .{ .float = -1.5e-10 } },
+        .{ .doc = "-9223372036854775808", .want = .{ .integer = std.math.minInt(i64) } },
+    };
+    for (cases) |c| {
+        for ([_]usize{ 8, 9 }) |buffer_len| {
+            var buffer: [9]u8 = undefined;
+            var trickle = TrickleReader.init(buffer[0..buffer_len], c.doc);
+            const decoded = try json.decode(json.Value, std.testing.allocator, &trickle.reader, .{});
+            defer decoded.deinit();
+            try testing.expectEqual(std.meta.activeTag(c.want), std.meta.activeTag(decoded.value));
+            switch (c.want) {
+                .integer => |i| try testing.expectEqual(i, decoded.value.integer),
+                .float => |f| try testing.expectEqual(f, decoded.value.float),
+                .number_string => |s| try testing.expectEqualStrings(s, decoded.value.number_string),
+                else => unreachable,
+            }
+        }
+    }
+}
+
+test "Value reads a stream of documents with allow_trailing_data" {
+    var reader: std.Io.Reader = .fixed("1 {\"a\":2}\n[3] -0 \"s\"");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const opts: json.DecodeOptions = .{ .allow_trailing_data = true };
+
+    try testing.expectEqual(@as(i64, 1), (try json.decodeLeaky(json.Value, arena.allocator(), &reader, opts)).integer);
+    const obj = try json.decodeLeaky(json.Value, arena.allocator(), &reader, opts);
+    try testing.expectEqual(@as(i64, 2), obj.object.get("a").?.integer);
+    const arr = try json.decodeLeaky(json.Value, arena.allocator(), &reader, opts);
+    try testing.expectEqual(@as(i64, 3), arr.array.items[0].integer);
+    try testing.expect(std.math.signbit((try json.decodeLeaky(json.Value, arena.allocator(), &reader, opts)).float));
+    try testing.expectEqualStrings("s", (try json.decodeLeaky(json.Value, arena.allocator(), &reader, opts)).string);
+    try testing.expectError(error.UnexpectedEndOfInput, json.decodeLeaky(json.Value, arena.allocator(), &reader, opts));
+}
+
+test "optional Value fields and omit_null_fields" {
+    const Omit = struct { a: ?json.Value = null, b: ?json.Value = null, c: json.Value = .null };
+    try expectEncodes(Omit{}, "{\"c\":null}");
+    try expectEncodes(Omit{ .a = .null, .b = .{ .integer = 1 } }, "{\"a\":null,\"b\":1,\"c\":null}");
+
+    const Keep = struct {
+        a: ?json.Value = null,
+
+        pub fn jsonFormat() json.StructOptions {
+            return .{ .omit_null_fields = false };
+        }
+    };
+    try expectEncodes(Keep{}, "{\"a\":null}");
+}

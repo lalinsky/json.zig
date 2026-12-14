@@ -1,9 +1,10 @@
 //! Static JSON encoding and decoding for Zig, driven by your types.
 //!
 //! Like msgpack.zig, everything is comptime-specialized into the destination
-//! type: there is no `Value`, no tokenizer, and no runtime schema. Encoding
-//! writes to a `std.Io.Writer` and decoding reads from a `std.Io.Reader`, so
-//! both work against sockets and files, not just complete buffers.
+//! type: there is no tokenizer and no runtime schema. Encoding writes to a
+//! `std.Io.Writer` and decoding reads from a `std.Io.Reader`, so both work
+//! against sockets and files, not just complete buffers. `Value` holds the
+//! parts of a document that have no fixed shape.
 
 const std = @import("std");
 
@@ -24,6 +25,13 @@ pub const Kind = decode_mod.Kind;
 pub const ObjectReader = decode_mod.ObjectReader;
 pub const ArrayReader = decode_mod.ArrayReader;
 pub const max_depth = decode_mod.max_depth;
+pub const max_number_len = decode_mod.max_number_len;
+
+const value_mod = @import("value.zig");
+
+pub const Value = value_mod.Value;
+pub const ObjectMap = value_mod.ObjectMap;
+pub const Array = value_mod.Array;
 
 pub const StructOptions = struct {
     /// How struct fields map to object keys.
@@ -221,6 +229,7 @@ pub fn decodeFromSliceLeaky(
 test {
     _ = encode_mod;
     _ = decode_mod;
+    _ = value_mod;
     _ = @import("test.zig");
     _ = @import("fuzz.zig");
 }
